@@ -22,6 +22,17 @@ jobs:
           java-version: 17
       - uses: gradle/actions/setup-gradle@v5
 
+      - name: Check signing secrets (shows set/missing only, never values)
+        env:
+          A: ${{ secrets.AUTOPSY_KEYSTORE_B64 }}
+          B: ${{ secrets.AUTOPSY_KEYSTORE_PASSWORD }}
+          C: ${{ secrets.AUTOPSY_KEY_ALIAS }}
+          D: ${{ secrets.AUTOPSY_KEY_PASSWORD }}
+        run: |
+          for n in A:AUTOPSY_KEYSTORE_B64 B:AUTOPSY_KEYSTORE_PASSWORD C:AUTOPSY_KEY_ALIAS D:AUTOPSY_KEY_PASSWORD; do
+            v="${n%%:*}"; if [ -n "${!v}" ]; then echo "${n#*:}: set"; else echo "::warning::${n#*:} is MISSING – release will use a throwaway key"; fi
+          done
+
       - name: Restore signing key (own key for AutoPsy)
         if: env.KEYSTORE_B64 != ''
         run: echo "$KEYSTORE_B64" | base64 -d > $RUNNER_TEMP/autopsy.jks && echo "AUTOPSY_KEYSTORE_FILE=$RUNNER_TEMP/autopsy.jks" >> $GITHUB_ENV
