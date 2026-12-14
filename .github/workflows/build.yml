@@ -13,7 +13,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     env:
-      KEYSTORE_B64: ${{ secrets.AUTOPSY_KEYSTORE_B64 }}
+      KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 || secrets.AUTOPSY_KEYSTORE_B64 }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-java@v5
@@ -24,12 +24,12 @@ jobs:
 
       - name: Check signing secrets (shows set/missing only, never values)
         env:
-          A: ${{ secrets.AUTOPSY_KEYSTORE_B64 }}
-          B: ${{ secrets.AUTOPSY_KEYSTORE_PASSWORD }}
-          C: ${{ secrets.AUTOPSY_KEY_ALIAS }}
-          D: ${{ secrets.AUTOPSY_KEY_PASSWORD }}
+          A: ${{ secrets.ANDROID_KEYSTORE_B64 || secrets.AUTOPSY_KEYSTORE_B64 }}
+          B: ${{ secrets.ANDROID_KEYSTORE_PASSWORD || secrets.AUTOPSY_KEYSTORE_PASSWORD }}
+          C: ${{ secrets.ANDROID_KEY_ALIAS || secrets.AUTOPSY_KEY_ALIAS }}
+          D: ${{ secrets.ANDROID_KEY_PASSWORD || secrets.AUTOPSY_KEY_PASSWORD }}
         run: |
-          for n in A:AUTOPSY_KEYSTORE_B64 B:AUTOPSY_KEYSTORE_PASSWORD C:AUTOPSY_KEY_ALIAS D:AUTOPSY_KEY_PASSWORD; do
+          for n in A:KEYSTORE_B64 B:KEYSTORE_PASSWORD C:KEY_ALIAS D:KEY_PASSWORD; do
             v="${n%%:*}"; if [ -n "${!v}" ]; then echo "${n#*:}: set"; else echo "::warning::${n#*:} is MISSING – release will use a throwaway key"; fi
           done
 
@@ -42,9 +42,9 @@ jobs:
 
       - name: Build release APK
         env:
-          AUTOPSY_KEYSTORE_PASSWORD: ${{ secrets.AUTOPSY_KEYSTORE_PASSWORD }}
-          AUTOPSY_KEY_ALIAS: ${{ secrets.AUTOPSY_KEY_ALIAS }}
-          AUTOPSY_KEY_PASSWORD: ${{ secrets.AUTOPSY_KEY_PASSWORD }}
+          AUTOPSY_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD || secrets.AUTOPSY_KEYSTORE_PASSWORD }}
+          AUTOPSY_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS || secrets.AUTOPSY_KEY_ALIAS }}
+          AUTOPSY_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD || secrets.AUTOPSY_KEY_PASSWORD }}
         run: |
           ./gradlew --no-daemon assembleRelease
           cp app/build/outputs/apk/release/app-release.apk AutoPsy.apk

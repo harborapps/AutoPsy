@@ -63,7 +63,7 @@ keytool -genkeypair -v -keystore autopsy.jks -alias autopsy -keyalg RSA -keysize
 base64 -w0 autopsy.jks   # copy the output
 ```
 
-Add these repo secrets: `AUTOPSY_KEYSTORE_B64` (the base64), `AUTOPSY_KEYSTORE_PASSWORD`, `AUTOPSY_KEY_ALIAS` (`autopsy`) and `AUTOPSY_KEY_PASSWORD`. Keep `autopsy.jks` backed up somewhere safe and out of the repo (it's in `.gitignore`).
+Add these repo secrets: `ANDROID_KEYSTORE_B64` (the base64), `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` (`autopsy`) and `ANDROID_KEY_PASSWORD` (the `AUTOPSY_*` names work too). Keep `autopsy.jks` backed up somewhere safe and out of the repo (it's in `.gitignore`).
 
 ## Layout
 
