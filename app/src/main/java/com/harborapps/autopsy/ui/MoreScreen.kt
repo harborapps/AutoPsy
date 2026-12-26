@@ -19,6 +19,7 @@ import com.harborapps.autopsy.Conn
 import com.harborapps.autopsy.MainViewModel
 import com.harborapps.autopsy.UiState
 import com.harborapps.autopsy.core.Pids
+import com.harborapps.autopsy.core.ReadState
 
 @Composable
 fun MoreScreen(s: UiState, vm: MainViewModel) {
@@ -43,12 +44,14 @@ private fun FreezeFrame(s: UiState, vm: MainViewModel) {
     Column(Modifier.verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text("A snapshot the engine computer saved the moment the check-engine light came on.", color = Muted)
         Button(onClick = { vm.readFreezeFrame() }, enabled = s.conn == Conn.CONNECTED && s.busy == null) { Text("Read freeze frame") }
-        s.freezeFrame?.let { (code, vals) ->
+        s.freezeFrame?.let { ff ->
             SectionCard {
-                if (code == null) Text("No freeze frame stored.", color = Ok)
+                if (ff.state == ReadState.FAILED) Text("Couldn't read the freeze frame: ${ff.detail ?: "no answer"}", color = Amber)
+                else if (ff.state == ReadState.NOT_REPORTED) Text("The car didn't send a freeze frame. That's common when no codes are stored, but it doesn't prove it.", color = Muted)
+                else if (ff.code == null) Text("No freeze frame stored.", color = Ok)
                 else {
-                    Text("Triggered by $code", fontWeight = FontWeight.Bold, fontSize = 18.sp)
-                    vals.forEach { (id, v) ->
+                    Text("Triggered by ${ff.code}", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                    ff.values.forEach { (id, v) ->
                         val p = Pids.byId[id] ?: return@forEach
                         KeyValue(p.name, "%.1f %s".format(p.unit.convert(v, vm.settings.imperial), p.unit.label(vm.settings.imperial)))
                     }

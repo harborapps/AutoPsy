@@ -10,9 +10,12 @@ class Module(
     var software: String? = null
     var protocol: String = "UDS"
     var dtcs: List<Dtc> = emptyList()
-    var error: String? = null
+    /** Why [dtcs] can't be trusted, or null once the codes were really read. Starts set, so an unread module never looks healthy. */
+    var error: String? = NOT_READ
     var clearResult: String? = null
     val key get() = address.label + bus.name
+
+    companion object { const val NOT_READ = "not read – the scan was stopped first" }
 }
 
 /**

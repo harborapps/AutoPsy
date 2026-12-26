@@ -21,6 +21,7 @@ import com.harborapps.autopsy.UiState
 import com.harborapps.autopsy.core.Dtc
 import com.harborapps.autopsy.core.DtcKind
 import com.harborapps.autopsy.core.Module
+import com.harborapps.autopsy.core.ReadState
 import com.harborapps.autopsy.core.VehicleId
 
 @Composable
@@ -51,14 +52,15 @@ fun CodesScreen(s: UiState, vm: MainViewModel) {
         if (rep != null) {
             item {
                 SectionCard {
-                    Text("${rep.totalCodes} code(s) in ${rep.modules.size} module(s)", fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+                    if (rep.stopped) Text("Incomplete scan", color = Amber, fontWeight = FontWeight.SemiBold)
+                    Text(rep.headline, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
                     Text(rep.vehicle.display + " · " + rep.protocol, color = Muted, fontSize = 13.sp)
                     (rep.notes + s.clearNotes).forEach { Spacer(Modifier.height(6.dp)); Text(it, color = Amber, fontSize = 13.sp) }
                 }
             }
             item { Text("ENGINE / EMISSIONS (generic OBD-II)", color = Muted, fontSize = 12.sp, letterSpacing = 1.sp) }
-            val generic = rep.obdCodes.flatMap { (k, m) -> m.flatMap { (ecu, l) -> l.map { Triple(k, ecu, it) } } }
-            if (generic.isEmpty()) item { Text("No emissions codes stored, pending or permanent.", color = Ok) }
+            val generic = rep.generic.flatMap { (k, r) -> r.codes.flatMap { (ecu, l) -> l.map { Triple(k, ecu, it) } } }
+            items(rep.genericLines) { Text(it.text, color = when (it.state) { ReadState.READ -> Ok; ReadState.FAILED -> Amber; else -> Muted }) }
             items(generic) { (_, ecu, d) ->
                 val name = rep.obdEcuNames[ecu] ?: "ECU %X".format(ecu)
                 DtcCard(d, name, rep.vehicle)
@@ -94,8 +96,8 @@ private fun DtcCard(d: Dtc, where: String, v: VehicleId) {
 
 @Composable
 private fun ModuleCard(m: Module, v: VehicleId, canClear: Boolean, onClear: () -> Unit) {
-    var open by remember(m.key) { mutableStateOf(m.dtcs.isNotEmpty()) }
-    val badge = when { m.error != null -> "?" to Muted; m.dtcs.isEmpty() -> "OK" to Ok; else -> "${m.dtcs.size}" to Bad }
+    var open by remember(m.key) { mutableStateOf(m.dtcs.isNotEmpty() || m.error != null) }
+    val badge = when { m.error != null -> "?" to Amber; m.dtcs.isEmpty() -> "OK" to Ok; else -> "${m.dtcs.size}" to Bad }
     SectionCard(modifier = Modifier.clickable { open = !open }) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {

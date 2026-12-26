@@ -87,15 +87,16 @@ class AdapterFinder(private val context: Context) {
     /** Opens the link and makes sure an ELM-compatible chip is on the other end. */
     fun openAndVerify(c: AdapterCandidate, log: (String) -> Unit): Elm327? {
         if (c.note != null && LOCKED.containsMatchIn(c.name)) { log("Skipping ${c.name}: ${c.note}"); return null }
-        val t = transportFor(c)
+        var t: Transport? = null
         return try {
+            t = transportFor(c) // can throw: Bluetooth permission withdrawn, mistyped Wi-Fi address
             if (t is WifiTransport) t.open(1500) else t.open()
             val elm = Elm327(t, log)
             val info = elm.initialize()
             if (info.version.isBlank()) { t.close(); null } else elm
         } catch (e: Exception) {
             log("${c.name}: ${e.message}")
-            t.close(); null
+            t?.close(); null
         }
     }
 

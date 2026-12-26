@@ -26,14 +26,14 @@ fun runChecks(verbose: Boolean = false): Int {
     check(live[0x0C] == 1726.0 && live[0x0D] == 50.0 && live[0x05] == 83.0, "multi-PID live data $live")
 
     val ff = sc.obd.freezeFrame()
-    check(ff.first == "P0301" && ff.second[0x0C] == 750.0, "freeze frame ${ff.first} ${ff.second}")
+    check(ff.code == "P0301" && ff.values[0x0C] == 750.0, "freeze frame ${ff.code} ${ff.values}")
 
     var lastP = 0f
     val rep = sc.scan(ScanOptions(deep = true), { p -> lastP = p.fraction; if (verbose) println("  .. ${p.message}") }, { false })
     print(rep.toText())
-    val stored = rep.obdCodes[DtcKind.STORED]!!.values.flatten().map { it.code }
+    val stored = rep.generic[DtcKind.STORED]!!.codes.values.flatten().map { it.code }
     check(stored == listOf("P0301", "P0420"), "generic stored codes $stored")
-    check(rep.obdCodes[DtcKind.PENDING]!!.values.flatten().map { it.code } == listOf("P0171"), "pending P0171")
+    check(rep.generic[DtcKind.PENDING]!!.codes.values.flatten().map { it.code } == listOf("P0171"), "pending P0171")
     check(rep.monitors?.milOn == true, "MIL on")
     val names = rep.modules.map { it.address.label }
     check(rep.modules.size == 6, "found 6 modules: $names")
@@ -59,7 +59,7 @@ fun runChecks(verbose: Boolean = false): Int {
     check(abs.clearResult == "cleared", "ABS cleared after response-pending: ${abs.clearResult}")
     sc.rescanModules(rep.modules) { }
     check(abs.dtcs.isEmpty() && pcm.dtcs.isEmpty(), "re-read shows codes gone")
-    check(sc.obd.readCodes(DtcKind.STORED).values.flatten().isEmpty(), "generic codes gone after Mode 04")
+    check(sc.obd.readCodes(DtcKind.STORED).codes.values.flatten().isEmpty(), "generic codes gone after Mode 04")
 
     // Parser edge cases
     check(Dtc.decode(0xC1, 0x21) == "U0121" && Dtc.decode(0x41, 0x23) == "C0123" && Dtc.decode(0x91, 0x23) == "B1123", "DTC letter decoding")
@@ -73,7 +73,7 @@ fun runChecks(verbose: Boolean = false): Int {
     // A clone that rejects ATCRA should still work for generic OBD
     val cl = Elm327(SimTransport(clone = true).also { it.open() })
     cl.initialize(); check(cl.connectVehicle() && !cl.info.isStn, "clone adapter connects (no ST commands, no CRA)")
-    check(Obd(cl).readCodes(DtcKind.STORED).values.flatten().size == 2, "clone reads generic codes")
+    check(Obd(cl).readCodes(DtcKind.STORED).codes.values.flatten().size == 2, "clone reads generic codes")
 
     println(if (failures == 0) "\nALL PASSED" else "\n$failures FAILED")
     return failures

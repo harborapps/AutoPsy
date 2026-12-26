@@ -16,6 +16,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.io.IOException
 import java.util.concurrent.Executors
 
 enum class Conn { DISCONNECTED, CONNECTING, ADAPTER_ONLY, CONNECTED }
@@ -39,7 +40,7 @@ data class UiState(
     val selectedPids: List<Int> = listOf(0x0C, 0x0D, 0x05, 0x04, 0x11, 0x0F, 0x42, 0x2F),
     val live: Map<Int, Double> = emptyMap(),
     val liveRunning: Boolean = false,
-    val freezeFrame: Pair<String?, Map<Int, Double>>? = null,
+    val freezeFrame: FreezeFrame? = null,
     val terminal: List<String> = emptyList(),
     val log: List<String> = emptyList(),
     val message: String? = null,
@@ -69,6 +70,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private var elm: Elm327? = null
     private var scanner: Scanner? = null
     private var liveJob: Job? = null
+    /** Bumped on every start and stop, so a finishing old run can't switch off the display of a newer one. */
+    @Volatile private var liveRun = 0
     @Volatile private var cancelFlag = false
 
     private val logBuf = ArrayDeque<String>()
@@ -114,8 +117,26 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             settings.lastAdapter = cand.key
             elm = e; scanner = Scanner(e, ::log)
             _state.update { it.copy(conn = Conn.ADAPTER_ONLY, adapter = e.info, adapterName = cand.name, status = "Adapter found – talking to the car…") }
-            connectVehicleInner()
+            talkToCar(e)
         }
+    }
+
+    /** [connectVehicleInner], surviving an adapter that disappears halfway (an uncaught exception here would crash the app). */
+    private fun talkToCar(e: Elm327) {
+        try { connectVehicleInner() } catch (ex: IOException) {
+            log("! ${ex.message}"); publishLog()
+            if (ex !is ElmException) linkLost(e, ex)
+            else _state.update { it.copy(status = "Adapter OK, but the car didn't answer", message = "The adapter reported a problem: ${ex.message}. Tap Retry.") }
+        }
+    }
+
+    /** The adapter is gone. Keeps the last report on screen, but nothing can be read or cleared until it's reconnected. */
+    private fun linkLost(e: Elm327, cause: Exception) {
+        runCatching { e.transport.close() }
+        if (elm !== e) return // the user already disconnected or moved to another adapter
+        elm = null; scanner = null
+        _state.update { it.copy(conn = Conn.DISCONNECTED, status = "Adapter disconnected", adapter = null, adapterName = null, live = emptyMap(),
+            message = "Lost the adapter: ${cause.message}. Check that it's plugged in, then reconnect.") }
     }
 
     private fun connectVehicleInner() {
@@ -127,20 +148,21 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 message = "Turn the ignition to ON (engine running is fine) and tap Retry. Battery reads ${e.batteryVoltage()}.") }
             return
         }
-        val v = runCatching { sc.identify() }.getOrDefault(VehicleId("", null, null))
-        val pids = runCatching { sc.obd.loadSupportedPids() }.getOrDefault(emptySet())
-        val mon = runCatching { sc.obd.monitorStatus() }.getOrNull()
+        val v = orNull { sc.identify() } ?: (VehicleId("", null, null))
+        val pids = orNull { sc.obd.loadSupportedPids() } ?: emptySet()
+        val mon = orNull { sc.obd.monitorStatus() }
         publishLog()
         _state.update {
-            it.copy(conn = Conn.CONNECTED, vehicle = v, protocol = Elm327.PROTOCOLS[e.vehicleProtocol], monitors = mon, supportedPids = pids,
+            it.copy(conn = Conn.CONNECTED, vehicle = v, report = null, clearNotes = emptyList(), freezeFrame = null, live = emptyMap(), protocol = Elm327.PROTOCOLS[e.vehicleProtocol], monitors = mon, supportedPids = pids,
                 status = "Connected", adapter = e.info.copy(voltage = e.batteryVoltage()),
                 message = if (v.hasSecurityGateway) "Secure Gateway vehicle: reading works; clearing body/chassis codes will be refused without an unlock." else null)
         }
     }
 
-    fun retryVehicle() = viewModelScope.launch(io) { _state.update { it.copy(status = "Talking to the car…") }; connectVehicleInner() }
+    fun retryVehicle() = viewModelScope.launch(io) { _state.update { it.copy(status = "Talking to the car…") }; elm?.let { talkToCar(it) } }
 
     fun disconnect(silent: Boolean = false) {
+        cancelFlag = true // the adapter thread can only close the link once a running scan ends
         stopLive()
         val e = elm; elm = null; scanner = null
         viewModelScope.launch(io) { runCatching { e?.transport?.close() } }
@@ -156,8 +178,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(io) {
             try { block() } catch (e: Exception) {
                 log("! ${e.message}")
-                _state.update { it.copy(message = "Lost the adapter: ${e.message}") }
-                if (e is java.io.IOException && elm?.transport?.isOpen == false) disconnect()
+                val used = elm
+                if (e is IOException && e !is ElmException && used != null) linkLost(used, e)
+                else if (used != null) _state.update { it.copy(message = "That didn't work: ${e.message}") }
             } finally {
                 publishLog()
                 _state.update { it.copy(busy = null, progress = null) }
@@ -180,15 +203,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val sc = scanner!!
         val rep = _state.value.report
         _state.update { it.copy(busy = "Clearing codes", progress = 0f) }
-        val notes = sc.clearAll(rep?.modules ?: emptyList()) { p -> _state.update { it.copy(busy = p.message, progress = p.fraction) } }
+        val show = { p: Progress -> _state.update { it.copy(busy = p.message, progress = p.fraction) } }
+        val notes = sc.clearAll(rep?.modules ?: emptyList(), show)
+        _state.update { it.copy(clearNotes = notes) }
         // Re-read so the screen shows what actually went away.
-        _state.update { it.copy(busy = "Re-reading codes", progress = 0f) }
-        val codes = LinkedHashMap<DtcKind, Map<Long, List<Dtc>>>()
-        for (k in listOf(DtcKind.STORED, DtcKind.PENDING, DtcKind.PERMANENT)) codes[k] = runCatching { sc.obd.readCodes(k) }.getOrDefault(emptyMap())
-        rep?.let { sc.rescanModules(it.modules) { p -> _state.update { s -> s.copy(progress = p.fraction) } } }
-        val mon = runCatching { sc.obd.monitorStatus() }.getOrNull()
-        val newRep = rep?.let { ScanReport(it.vehicle, it.adapter, it.protocol, mon, codes, it.obdEcuNames, it.modules, it.notes) }
-        _state.update { it.copy(report = newRep ?: it.report, reportRev = it.reportRev + 1, monitors = mon, clearNotes = notes) }
+        val after = sc.reportAfterClear(rep, show)
+        _state.update { it.copy(report = after, reportRev = it.reportRev + 1, monitors = after.monitors) }
     }
 
     fun clearModule(m: Module) = guard {
@@ -196,12 +216,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         m.clearResult = scanner!!.clearOne(m)
         scanner!!.rescanModules(listOf(m)) {}
         _state.update { it.copy(reportRev = it.reportRev + 1, message = "${m.name}: ${m.clearResult}") }
-    }
-
-    fun clearEmissionsOnly() = guard {
-        _state.update { it.copy(busy = "Clearing emissions codes") }
-        val ok = scanner!!.obd.clearCodes()
-        _state.update { it.copy(message = if (ok) "Emissions codes cleared" else "Engine computer didn't confirm – try key on, engine off") }
     }
 
     // ------------------------------------------------------------------ live data
@@ -213,24 +227,33 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun startLive() {
         if (liveJob?.isActive == true || scanner == null || _state.value.busy != null) return
-        _state.update { it.copy(liveRunning = true) }
+        val run = ++liveRun
+        _state.update { it.copy(liveRunning = true, live = emptyMap()) }
         liveJob = viewModelScope.launch(io) {
-            while (isActive) {
+            var silent = 0
+            while (isActive && liveRun == run) {
                 val sel = _state.value.selectedPids.mapNotNull { Pids.byId[it] }
                     .filter { _state.value.supportedPids.isEmpty() || it.id in _state.value.supportedPids }
                 if (sel.isEmpty()) { delay(500); continue }
                 try {
                     val vals = scanner?.obd?.read(sel) ?: break
-                    _state.update { it.copy(live = it.live + vals) }
+                    if (liveRun != run) break
+                    _state.update { it.copy(live = vals) } // replace, never merge: an old number must not pass for a live one
+                    silent = if (vals.isEmpty()) silent + 1 else 0
+                    if (silent >= 3) { _state.update { it.copy(message = "Live data stopped: the car isn't answering. Is the key on?") }; break }
                 } catch (e: Exception) {
-                    log("! live: ${e.message}"); _state.update { it.copy(message = "Live data stopped: ${e.message}") }; break
+                    log("! live: ${e.message}")
+                    val used = elm
+                    if (e is IOException && e !is ElmException && used != null) linkLost(used, e)
+                    else if (used != null) _state.update { it.copy(live = emptyMap(), message = "Live data stopped: ${e.message}") }
+                    break
                 }
             }
-            _state.update { it.copy(liveRunning = false) }
+            if (liveRun == run) _state.update { it.copy(liveRunning = false) }
         }
     }
 
-    fun stopLive() { liveJob?.cancel(); liveJob = null; _state.update { it.copy(liveRunning = false) } }
+    fun stopLive() { liveRun++; liveJob?.cancel(); liveJob = null; _state.update { it.copy(liveRunning = false) } }
 
     fun readFreezeFrame() = guard {
         _state.update { it.copy(busy = "Reading freeze frame") }
@@ -249,7 +272,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val e = elm ?: run { toast("Connect an adapter first"); return }
         stopLive()
         viewModelScope.launch(io) {
-            val lines = try { e.raw(cmd.trim(), 8000) } catch (ex: Exception) { listOf("! ${ex.message}") }
+            val lines = try { e.terminal(cmd.trim()) } catch (ex: Exception) { listOf("! ${ex.message}") }
             _state.update { it.copy(terminal = (it.terminal + "> $cmd" + lines).takeLast(400)) }
         }
     }
