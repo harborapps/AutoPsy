@@ -128,13 +128,14 @@ class BleTransport(private val context: Context, private val device: BluetoothDe
         val type = if (c.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE != 0)
             BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE else BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
         val chunk = maxOf(20, mtu - 3)
-        var off = 0
+        var off = 0; var refused = 0
         while (off < data.size) {
+            if (!connected || refused > 100) throw IOException("Bluetooth adapter stopped accepting data")
             val part = data.copyOfRange(off, minOf(data.size, off + chunk))
             if (!writeSlot.tryAcquire(2, TimeUnit.SECONDS)) writeSlot.drainPermits() // lost callback – carry on
             val ok = if (Build.VERSION.SDK_INT >= 33) g.writeCharacteristic(c, part, type) == BluetoothGatt.GATT_SUCCESS
                      else @Suppress("DEPRECATION") run { c.writeType = type; c.value = part; g.writeCharacteristic(c) }
-            if (!ok) { writeSlot.release(); Thread.sleep(30); continue } // stack busy: retry this chunk
+            if (!ok) { writeSlot.release(); refused++; Thread.sleep(30); continue } // stack busy: retry this chunk
             off += part.size
         }
         if (!writeSlot.tryAcquire(2, TimeUnit.SECONDS)) {} ; writeSlot.release()

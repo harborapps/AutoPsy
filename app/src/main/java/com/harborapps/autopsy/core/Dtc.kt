@@ -128,8 +128,8 @@ object DtcDescriptions {
     init {
         // ---- generated families
         val o2 = listOf("Circuit Malfunction", "Circuit Low Voltage", "Circuit High Voltage", "Circuit Slow Response", "Circuit No Activity Detected", "Heater Circuit Malfunction")
-        val o2Base = listOf(0x130 to "Bank 1 Sensor 1", 0x136 to "Bank 1 Sensor 2", 0x142 to "Bank 1 Sensor 3", 0x150 to "Bank 2 Sensor 1", 0x156 to "Bank 2 Sensor 2", 0x162 to "Bank 2 Sensor 3")
-        for ((base, where) in o2Base) o2.forEachIndexed { i, s -> put("P%04X".format(base + i), "O2 Sensor $s ($where)") }
+        val o2Base = listOf(130 to "Bank 1 Sensor 1", 136 to "Bank 1 Sensor 2", 142 to "Bank 1 Sensor 3", 150 to "Bank 2 Sensor 1", 156 to "Bank 2 Sensor 2", 162 to "Bank 2 Sensor 3")
+        for ((base, where) in o2Base) o2.forEachIndexed { i, s -> put("P%04d".format(base + i), "O2 Sensor $s ($where)") }
         for (c in 1..12) {
             put("P02" + "%02d".format(c), "Injector Circuit Malfunction – Cylinder $c")
             put("P03" + "%02d".format(c), "Cylinder $c Misfire Detected")

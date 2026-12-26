@@ -78,3 +78,5 @@ app/src/test/  simulated ELM327 + car; end-to-end engine test
 ## Tests
 
 `./gradlew testDebugUnitTest` runs the engine against a simulated ELM327 plugged into a fake 2013 F-150. The fake car has a PCM, TCM, ABS, a BCM that refuses clears with "security access denied", a KWP-only module on VW-style IDs, a 29-bit module and a Toyota-style extended-address module. The test checks protocol detection, VIN decoding, multi-PID live data, freeze frame, the full sweep (6 modules found), UDS/KWP code reads, response-pending handling during clears, refusal messages, and a clone adapter that rejects CAN filter commands.
+
+`FaultTest` breaks that simulated car on purpose (silent car, bus errors, lost frames, dropped link, stopped scan, refused addresses and clears, terminal commands) and checks that AutoPsy never reports "no codes" unless the car really said so.

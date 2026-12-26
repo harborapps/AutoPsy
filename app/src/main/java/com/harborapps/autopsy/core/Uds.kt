@@ -1,12 +1,12 @@
 package com.harborapps.autopsy.core
 
-class UdsResponse(val data: ByteArray?, val nrc: Int?, val silent: Boolean = false) {
+class UdsResponse(val data: ByteArray?, val nrc: Int?, val silent: Boolean = false, /** Why the request failed, if it was more than plain silence. */ val error: String? = null) {
     val ok get() = data != null
     val nrcText: String? get() = nrc?.let { Uds.nrcName(it) }
     override fun toString() = when {
         data != null -> data.hex()
         nrc != null -> "NRC ${nrc.hex2()} ${Uds.nrcName(nrc)}"
-        else -> "no response"
+        else -> error ?: "no response"
     }
 }
 
@@ -16,7 +16,7 @@ class Uds(private val elm: Elm327) {
     fun request(addr: CanAddress, payload: ByteArray, timeoutMs: Long = 3000): UdsResponse {
         val sid = payload[0].u()
         repeat(6) {
-            val msgs = try { elm.request(addr, payload, timeoutMs) } catch (e: ElmException) { return UdsResponse(null, null, silent = true) }
+            val msgs = try { elm.request(addr, payload, timeoutMs) } catch (e: ElmException) { return UdsResponse(null, null, silent = true, error = e.message) }
             val pos = msgs.lastOrNull { it.data.isNotEmpty() && it.data[0].u() == sid + 0x40 }
             if (pos != null) return UdsResponse(pos.data, null)
             val neg = msgs.lastOrNull { it.data.size >= 3 && it.data[0].u() == 0x7F && it.data[1].u() == sid }
@@ -44,10 +44,11 @@ class Uds(private val elm: Elm327) {
             session(addr, 0x03); r = request(addr, byteArrayOf(0x19, 0x02, 0xFF.toByte()), 4000)
         }
         if (r.ok) return "UDS" to Result.success(parseUds19(r.data!!))
+        if (r.error != null) return "?" to Result.failure(ElmException(r.error)) // unreadable, not "speaks another protocol"
         if (r.nrc == 0x11 || r.nrc == 0x31 || r.nrc == 0x12 || r.silent) {
             val k = request(addr, byteArrayOf(0x18, 0x02, 0xFF.toByte(), 0x00), 4000)
             if (k.ok) return "KWP2000" to Result.success(parseKwp18(k.data!!))
-            if (r.silent && k.silent) return "?" to Result.failure(ElmException("No response"))
+            if (r.silent && k.silent) return "?" to Result.failure(ElmException(k.error ?: "No response"))
         }
         return "UDS" to Result.failure(ElmException(r.toString()))
     }

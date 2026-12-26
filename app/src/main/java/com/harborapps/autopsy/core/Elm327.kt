@@ -2,13 +2,21 @@ package com.harborapps.autopsy.core
 
 import java.io.IOException
 
-class ElmException(msg: String) : IOException(msg)
+/** The adapter or car answered with an error (or not at all). Any other IOException means the link itself is gone. */
+open class ElmException(msg: String) : IOException(msg)
+
+/** Part of the answer went missing, so whatever arrived can't be trusted. */
+class IncompleteReply(msg: String) : ElmException(msg)
+
+/** Runs an optional read: null if it fails, but a lost adapter link is still thrown so nobody mistakes it for "no answer". */
+inline fun <T> orNull(block: () -> T): T? =
+    try { block() } catch (e: Exception) { if (e is IOException && e !is ElmException) throw e; null }
 
 /** One CAN frame or legacy (J1850 / K-line) message as printed by the adapter. */
 class Frame(val id: Long, val data: ByteArray)
 
 /** A complete (reassembled) diagnostic message from one ECU. */
-class EcuMessage(val ecu: Long, val data: ByteArray) {
+class EcuMessage(val ecu: Long, val data: ByteArray, val complete: Boolean = true) {
     override fun toString() = "%X: %s".format(ecu, data.hex())
 }
 
@@ -74,6 +82,9 @@ class Elm327(val transport: Transport, private val log: (String) -> Unit = {}) {
             "DATA ERROR", "BUFFER FULL", "STOPPED", "<RX ERROR", "ERR", "BUS INIT ERROR", "ACT ALERT", "LV RESET",
         )
         const val PAD = 0xAA
+
+        /** Services that only read, so they are safe to send again after a garbled answer. */
+        private val READ_SERVICES = setOf(0x01, 0x02, 0x03, 0x07, 0x09, 0x0A, 0x18, 0x19, 0x22)
     }
 
     var info = AdapterInfo("", "", false, "", "", emptySet()); private set
@@ -88,6 +99,14 @@ class Elm327(val transport: Transport, private val log: (String) -> Unit = {}) {
 
     private val unsupported = HashSet<String>()
     private val atState = HashMap<String, String>()
+
+    /** The last [raw] call never saw the adapter's prompt, so its answer may be cut short. */
+    private var cutOff = false
+    /** Someone typed commands in the terminal: the adapter's settings no longer match [atState]. */
+    private var dirty = false
+    /** The transmit header may point at a module instead of the OBD broadcast address. */
+    private var headerMoved = false
+    private var bus = Bus.HS_CAN
 
     // ---------------------------------------------------------------- low level
 
@@ -120,6 +139,7 @@ class Elm327(val transport: Transport, private val log: (String) -> Unit = {}) {
                 }
             }
         lines.forEach { log("< $it") }
+        cutOff = !gotPrompt
         if (!gotPrompt) {
             log("! no prompt after ${timeoutMs}ms – recovering")
             recover()
@@ -144,6 +164,27 @@ class Elm327(val transport: Transport, private val log: (String) -> Unit = {}) {
             }
             while (transport.read(0) != null) {}
         } catch (_: Exception) { }
+    }
+
+    /** A command typed by the user. It can change any adapter setting, so ours are restored before the app's next request. */
+    @Synchronized
+    fun terminal(cmd: String, timeoutMs: Long = 8000): List<String> { dirty = true; return raw(cmd, timeoutMs) }
+
+    /** Puts back every setting the driver relies on, if the terminal was used since the last request. */
+    private fun ensureClean() {
+        if (!dirty) return
+        log("Restoring adapter settings after terminal use")
+        atState.clear()
+        headerMoved = true
+        bus = Bus.HS_CAN
+        at("ATD") // all defaults
+        at("ATE0"); at("ATL0"); at("ATS1")
+        if (!at("ATH1")) throw ElmException("Adapter did not accept its settings – reconnect it")
+        at("ATD0"); at("ATAT1"); at("ATST32"); at("ATCEA")
+        setAt("CAF", "1"); setAt("R", "1")
+        if (vehicleProtocol != 0) setProtocol(vehicleProtocol)
+        if (at("ATAR")) atState["CRA"] = "AUTO"
+        dirty = false
     }
 
     /** AT/ST command. Returns false if the adapter does not know it ("?"). */
@@ -198,6 +239,7 @@ class Elm327(val transport: Transport, private val log: (String) -> Unit = {}) {
     /** Find the vehicle protocol. Tries automatic search, then each protocol explicitly (helps clones). */
     @Synchronized
     fun connectVehicle(preferred: Int? = null): Boolean {
+        ensureClean()
         val attempts = buildList {
             if (preferred != null && preferred != 0) add(preferred)
             add(0); addAll(listOf(6, 8, 7, 9, 2, 1, 3, 5, 4))
@@ -229,25 +271,52 @@ class Elm327(val transport: Transport, private val log: (String) -> Unit = {}) {
 
     // ---------------------------------------------------------------- generic OBD (functional broadcast)
 
-    /** Request on the default OBD functional address; returns one message per responding ECU. */
+    /**
+     * Request on the default OBD functional address; returns one message per responding ECU.
+     * An empty list means nobody answered. With [strict], a garbled or partial answer is an error
+     * (after one retry) instead of being silently dropped – use it wherever "nothing" would look like good news.
+     */
     @Synchronized
-    fun requestObd(hex: String, timeoutMs: Long = 4000): List<EcuMessage> {
+    fun requestObd(hex: String, timeoutMs: Long = 4000, strict: Boolean = false): List<EcuMessage> =
+        retryRead(hex.take(2).toInt(16)) { requestObdOnce(hex, timeoutMs, strict) }
+
+    private fun <T> retryRead(service: Int, block: () -> T): T =
+        try { block() } catch (e: IncompleteReply) {
+            if (service !in READ_SERVICES) throw e
+            log("! ${e.message} – asking again")
+            block()
+        }
+
+    private fun requestObdOnce(hex: String, timeoutMs: Long, strict: Boolean): List<EcuMessage> {
+        ensureClean()
         if (isCan && vehicleProtocol != 0 && currentProtocol != vehicleProtocol) setProtocol(vehicleProtocol)
         if (isCan) {
-            if (is29) { setAt("CP", "18"); setAt("SH", "DB33F1") } else setAt("SH", "7DF")
+            val ok = if (is29) { setAt("CP", "18"); setAt("SH", "DB33F1") } else setAt("SH", "7DF")
+            if (ok) headerMoved = false
+            else if (headerMoved) throw ElmException("Adapter rejected the OBD address")
             if (atState["CRA"] != "AUTO") { if (at("ATAR")) atState["CRA"] = "AUTO" }
             setAt("FCSM", "0")
         }
         val lines = raw(hex, timeoutMs)
-        checkErrors(lines, allowNoData = true)
-        return reassemble(parseFrames(lines), ext = false)
+        checkErrors(lines, strict)
+        return completeOnly(reassemble(parseFrames(lines), ext = false), strict)
     }
 
-    private fun checkErrors(lines: List<String>, allowNoData: Boolean) {
-        val err = lines.firstOrNull { l -> ERRORS.any { l.startsWith(it) } || l == "?" } ?: return
-        if (allowNoData && err.startsWith("NO DATA")) return
-        if (lines.any { Hex.isHex(it.replace(" ", "")) }) return // partial data is still data
-        throw ElmException(err)
+    private fun checkErrors(lines: List<String>, strict: Boolean) {
+        val err = lines.firstOrNull { l -> l == "?" || ERRORS.any { l.contains(it) } }
+        if (err == null) {
+            if (strict && cutOff) throw IncompleteReply("The adapter's answer was cut off")
+            return
+        }
+        if (err.startsWith("NO DATA")) return
+        val garbled = lines.any { Hex.isHex(it.replace(" ", "")) } || err.contains("RX ERROR") || err.contains("DATA ERROR")
+        if (garbled && strict) throw IncompleteReply("Garbled answer ($err)")
+        if (!garbled) throw ElmException(if (err == "?") "Adapter did not understand the request" else err)
+    }
+
+    private fun completeOnly(msgs: List<EcuMessage>, strict: Boolean): List<EcuMessage> {
+        if (strict && msgs.any { !it.complete }) throw IncompleteReply("Part of the answer was lost")
+        return msgs.filter { it.complete }
     }
 
     // ---------------------------------------------------------------- physical addressing (modules)
@@ -256,21 +325,11 @@ class Elm327(val transport: Transport, private val log: (String) -> Unit = {}) {
     @Synchronized
     fun select(addr: CanAddress) {
         if (!vehicleIsCan) throw ElmException("Module addressing needs a CAN vehicle")
-        val want = when {
-            addr.bits29 && vehicleProtocol == 6 -> 7
-            addr.bits29 && vehicleProtocol == 8 -> 9
-            !addr.bits29 && vehicleProtocol == 7 -> 6
-            !addr.bits29 && vehicleProtocol == 9 -> 8
-            else -> vehicleProtocol
-        }
-        if (currentProtocol != want) setProtocol(want)
+        aim(addr.tx, addr.bits29)
         if (addr.bits29) {
-            setAt("CP", ((addr.tx shr 24) and 0x1F).toInt().hex2())
-            setAt("SH", "%06X".format(addr.tx and 0xFFFFFF))
             setAt("CRA", "%08X".format(addr.rx))
             setAt("FCSH", "%08X".format(addr.tx))
         } else {
-            setAt("SH", "%03X".format(addr.tx))
             setAt("CRA", "%03X".format(addr.rx))
             setAt("FCSH", "%03X".format(addr.tx))
         }
@@ -279,17 +338,42 @@ class Elm327(val transport: Transport, private val log: (String) -> Unit = {}) {
     }
 
     /**
+     * Point the transmit header at [tx]. Throws if the adapter refuses: sending anyway would deliver
+     * the request (possibly a clear) to whichever module was addressed before.
+     */
+    private fun aim(tx: Long, bits29: Boolean) {
+        ensureClean()
+        val want = when {
+            bus != Bus.HS_CAN -> if (bits29) throw ElmException("No 29-bit addressing on this bus") else 6
+            bits29 && vehicleProtocol == 6 -> 7
+            bits29 && vehicleProtocol == 8 -> 9
+            !bits29 && vehicleProtocol == 7 -> 6
+            !bits29 && vehicleProtocol == 9 -> 8
+            else -> vehicleProtocol
+        }
+        if (currentProtocol != want) setProtocol(want)
+        val prio = ((tx shr 24) and 0x1F).toInt()
+        val ok = if (bits29) (setAt("CP", prio.hex2()) || prio == 0x18) && setAt("SH", "%06X".format(tx and 0xFFFFFF)) // 18 is the default
+                 else setAt("SH", "%03X".format(tx))
+        if (!ok) throw ElmException("Adapter rejected the module's address")
+        headerMoved = true
+    }
+
+    /**
      * Send a diagnostic request to one module and return what it answered.
      * Uses the adapter's own ISO-TP for normal addressing and short requests,
      * and a manual ISO-TP implementation for extended addressing or long (multi-frame) requests.
      */
     @Synchronized
-    fun request(addr: CanAddress, payload: ByteArray, timeoutMs: Long = 3000): List<EcuMessage> {
+    fun request(addr: CanAddress, payload: ByteArray, timeoutMs: Long = 3000): List<EcuMessage> =
+        retryRead(payload[0].u()) { requestOnce(addr, payload, timeoutMs) }
+
+    private fun requestOnce(addr: CanAddress, payload: ByteArray, timeoutMs: Long): List<EcuMessage> {
         if (addr.txExt != null || addr.rxExt != null || payload.size > 7) return manualIsoTp(addr, payload, timeoutMs)
         select(addr)
         val lines = raw(payload.hex(""), timeoutMs)
-        checkErrors(lines, allowNoData = true)
-        return reassemble(parseFrames(lines).filter { it.id == addr.rx }, ext = false)
+        checkErrors(lines, strict = true)
+        return completeOnly(reassemble(parseFrames(lines).filter { it.id == addr.rx }, ext = false), strict = true)
     }
 
     /** ISO-TP done by hand with ATCAF0: works on any ELM, needed for extended addressing and long writes. */
@@ -297,6 +381,8 @@ class Elm327(val transport: Transport, private val log: (String) -> Unit = {}) {
         select(addr)
         val pre = addr.txExt?.let { byteArrayOf(it.toByte()) } ?: ByteArray(0)
         val room = 8 - pre.size
+        /** Sends a frame whose answer matters, and refuses a garbled one. */
+        fun ask(cmd: String): List<Frame> = raw(cmd, timeoutMs).let { checkErrors(it, strict = true); parseFrames(it) }
         fun frame(vararg parts: ByteArray): String {
             val b = parts.fold(pre) { acc, p -> acc + p }
             return (b + ByteArray(8 - b.size) { PAD.toByte() }).hex("")
@@ -306,7 +392,7 @@ class Elm327(val transport: Transport, private val log: (String) -> Unit = {}) {
             val frames = ArrayList<Frame>()
             if (payload.size <= room - 1) {
                 setAt("R", "1")
-                frames += parseFrames(raw(frame(byteArrayOf(payload.size.toByte()), payload), timeoutMs))
+                frames += ask(frame(byteArrayOf(payload.size.toByte()), payload))
             } else {
                 // First frame
                 val len = payload.size
@@ -328,8 +414,8 @@ class Elm327(val transport: Transport, private val log: (String) -> Unit = {}) {
                     val needFc = bs != 0 && sinceFc == bs && !last
                     if (last || needFc) {
                         setAt("R", "1")
-                        val l = raw(cf, timeoutMs)
-                        if (needFc) { sinceFc = 0 } else frames += parseFrames(l)
+                        val l = ask(cf)
+                        if (needFc) { sinceFc = 0 } else frames += l
                     } else {
                         setAt("R", "0")
                         raw(cf, 500)
@@ -345,10 +431,10 @@ class Elm327(val transport: Transport, private val log: (String) -> Unit = {}) {
                 val have = first.size - 2 + mine.map { stripExt(it, addr) }.filter { it.isNotEmpty() && it[0].u() shr 4 == 2 }.sumOf { it.size - 1 }
                 if (have < total) {
                     setAt("R", "1")
-                    mine += parseFrames(raw(frame(byteArrayOf(0x30, 0x00, 0x00)), timeoutMs)).filter { it.id == addr.rx }
+                    mine += ask(frame(byteArrayOf(0x30, 0x00, 0x00))).filter { it.id == addr.rx }
                 }
             }
-            return reassemble(mine, ext = addr.rxExt != null)
+            return completeOnly(reassemble(mine, ext = addr.rxExt != null), strict = true)
         } finally {
             setAt("CAF", "1"); setAt("R", "1")
         }
@@ -363,14 +449,7 @@ class Elm327(val transport: Transport, private val log: (String) -> Unit = {}) {
      */
     @Synchronized
     fun probe(tx: Long, bits29: Boolean, filterId: Long, mask: Long, txExt: Int? = null): List<CanAddress> {
-        val want = when {
-            bits29 && vehicleProtocol == 6 -> 7; bits29 && vehicleProtocol == 8 -> 9
-            !bits29 && vehicleProtocol == 7 -> 6; !bits29 && vehicleProtocol == 9 -> 8
-            else -> vehicleProtocol
-        }
-        if (currentProtocol != want) setProtocol(want)
-        if (bits29) { setAt("CP", ((tx shr 24) and 0x1F).toInt().hex2()); setAt("SH", "%06X".format(tx and 0xFFFFFF)) }
-        else setAt("SH", "%03X".format(tx))
+        aim(tx, bits29)
         val f = if (bits29) "%08X".format(filterId) else "%03X".format(filterId)
         val m = if (bits29) "%08X".format(mask) else "%03X".format(mask)
         if (atState["CF"] != f || atState["CM"] != m || atState["CRA"] != "MASK") {
@@ -381,6 +460,7 @@ class Elm327(val transport: Transport, private val log: (String) -> Unit = {}) {
             try { raw(byteArrayOf(txExt.toByte(), 0x02, 0x3E, 0x00, PAD.toByte(), PAD.toByte(), PAD.toByte(), PAD.toByte()).hex(""), 1500) }
             finally { setAt("CAF", "1") }
         } else raw("3E00", 1500)
+        checkErrors(lines, strict = false)
         return parseFrames(lines).filter { it.id != tx }.mapNotNull { fr ->
             val d = if (txExt != null) fr.data.drop(1).toByteArray() else fr.data
             if (d.size < 3) return@mapNotNull null
@@ -392,6 +472,7 @@ class Elm327(val transport: Transport, private val log: (String) -> Unit = {}) {
 
     /** Fast, short-timeout mode for sweeping hundreds of addresses. */
     fun sweepTiming(on: Boolean) {
+        ensureClean()
         if (on) { at("ATAT0"); at("ATST19") } // ~100 ms per silent address
         else { at("ATAT1"); at("ATST32") }
     }
@@ -424,12 +505,17 @@ class Elm327(val transport: Transport, private val log: (String) -> Unit = {}) {
         return out
     }
 
-    /** ISO 15765-2 reassembly of frames as printed with headers on. Legacy messages pass straight through. */
+    /**
+     * ISO 15765-2 reassembly of frames as printed with headers on. Legacy messages pass straight through.
+     * If a frame is missing or out of order the bytes after it no longer line up, so the message comes back
+     * empty with [EcuMessage.complete] = false rather than as a shorter (and wrong) list of codes.
+     */
     fun reassemble(frames: List<Frame>, ext: Boolean): List<EcuMessage> {
         if (!isCan) return frames.map { EcuMessage(it.id, it.data) }
         val out = ArrayList<EcuMessage>()
-        class Pending(val total: Int) { val buf = java.io.ByteArrayOutputStream() }
+        class Pending(val total: Int) { var next = 1; val buf = java.io.ByteArrayOutputStream() }
         val pending = LinkedHashMap<Long, Pending>()
+        fun broken(id: Long) { out += EcuMessage(id, ByteArray(0), complete = false) }
         for (f in frames) {
             val d = if (ext && f.data.isNotEmpty()) f.data.copyOfRange(1, f.data.size) else f.data
             if (d.isEmpty()) continue
@@ -437,15 +523,18 @@ class Elm327(val transport: Transport, private val log: (String) -> Unit = {}) {
                 0 -> {
                     var len = d[0].u() and 0x0F; var off = 1
                     if (len == 0 && d.size > 1) { len = d[1].u(); off = 2 }
-                    out += EcuMessage(f.id, d.copyOfRange(off, minOf(off + len, d.size)))
+                    if (off + len > d.size) broken(f.id) else out += EcuMessage(f.id, d.copyOfRange(off, off + len))
                 }
                 1 -> {
+                    if (pending.remove(f.id) != null || d.size < 2) broken(f.id)
                     if (d.size < 2) continue
                     val total = ((d[0].u() and 0x0F) shl 8) or d[1].u()
                     pending[f.id] = Pending(total).also { it.buf.write(d, 2, d.size - 2) }
                 }
                 2 -> {
-                    val p = pending[f.id] ?: continue
+                    val p = pending[f.id]
+                    if (p == null || (d[0].u() and 0x0F) != p.next) { pending.remove(f.id); broken(f.id); continue }
+                    p.next = (p.next + 1) and 0x0F
                     p.buf.write(d, 1, d.size - 1)
                     if (p.buf.size() >= p.total) {
                         out += EcuMessage(f.id, p.buf.toByteArray().copyOf(p.total)); pending.remove(f.id)
@@ -454,7 +543,7 @@ class Elm327(val transport: Transport, private val log: (String) -> Unit = {}) {
                 else -> {}
             }
         }
-        pending.forEach { (id, p) -> out += EcuMessage(id, p.buf.toByteArray()) } // truncated – better than nothing
+        pending.keys.forEach { broken(it) }
         return out
     }
 
@@ -466,11 +555,13 @@ class Elm327(val transport: Transport, private val log: (String) -> Unit = {}) {
      */
     @Synchronized
     fun switchBus(bus: Bus): Boolean {
+        ensureClean()
         val ok = when (bus) {
             Bus.HS_CAN -> { if (info.isStn) at("STP33"); true }
             Bus.MS_CAN -> info.isStn && at("STP53")
             Bus.SW_CAN -> info.isStn && at("STP63")
         }
+        if (ok) this.bus = bus
         if (ok && bus == Bus.HS_CAN && vehicleProtocol != 0) setProtocol(vehicleProtocol)
         if (ok && bus != Bus.HS_CAN) { currentProtocol = 6; forgetCanState() } // treat as 11-bit CAN for parsing
         return ok
